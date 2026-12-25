@@ -324,10 +324,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("GHOST_API_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
     let api_key = std::env::var("GHOST_ADMIN_API_KEY").ok();
 
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+
     let state = RaveCmsMcpState {
         api_base_url,
         api_key_raw: api_key,
-        client: reqwest::blocking::Client::new(),
+        client,
     };
 
     let server_config = ServerConfig::new()
@@ -512,6 +518,35 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map_err(|e| MCPError::Protocol(format!("Failed to encode JWT: {}", e)))
     }
 
+    fn validate_id(id: &str) -> Result<&str, MCPError> {
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(MCPError::Protocol(format!("Invalid id '{}'", id)));
+        }
+        Ok(id)
+    }
+
+    fn validate_slug(slug: &str) -> Result<&str, MCPError> {
+        if slug.is_empty()
+            || slug.len() > 200
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(MCPError::Protocol(format!("Invalid slug '{}'", slug)));
+        }
+        Ok(slug)
+    }
+
+    fn validate_status(status: &str) -> Result<&str, MCPError> {
+        if !matches!(status, "draft" | "published" | "scheduled") {
+            return Err(MCPError::Protocol(format!(
+                "Invalid status '{}'; expected draft, published, or scheduled",
+                status
+            )));
+        }
+        Ok(status)
+    }
+
     fn call_ghost_api(
         state: &RaveCmsMcpState,
         method: reqwest::Method,
@@ -519,13 +554,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         query: Vec<(String, String)>,
         body: Option<Value>,
     ) -> Result<Value, MCPError> {
-        let mut url = format!("{}/ghost/api/admin{}", state.api_base_url, endpoint);
-        if !query.is_empty() {
-            let q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-            url.push_str(&format!("?{}", q.join("&")));
+        let base_url = format!("{}/ghost/api/admin{}", state.api_base_url, endpoint);
+        let url = if query.is_empty() {
+            reqwest::Url::parse(&base_url)
+        } else {
+            reqwest::Url::parse_with_params(&base_url, &query)
         }
-
-        let mut request = state.client.request(method, &url);
+        .map_err(|e| MCPError::Protocol(format!("Invalid API URL: {}", e)))?;
+        let mut request = state.client.request(method, url);
 
         if let Some(raw_key) = &state.api_key_raw {
             let token = generate_admin_jwt(raw_key)?;
@@ -574,6 +610,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 query.push(("offset".to_string(), offset.to_string()));
             }
             if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
+                let status = validate_status(status)?;
                 query.push(("filter".to_string(), format!("status:{}", status)));
             }
 
@@ -586,9 +623,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let state = state.clone();
         move |params: Value| {
             let endpoint = if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
-                format!("/posts/{}", id)
+                format!("/posts/{}", validate_id(id)?)
             } else if let Some(slug) = params.get("slug").and_then(|v| v.as_str()) {
-                format!("/posts/slug/{}", slug)
+                format!("/posts/slug/{}", validate_slug(slug)?)
             } else {
                 return Err(MCPError::Protocol("Missing id or slug".to_string()));
             };
@@ -612,6 +649,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         move |params: Value| {
             let id = params.get("id").and_then(|v| v.as_str())
                 .ok_or_else(|| MCPError::Protocol("Missing id".to_string()))?;
+            let id = validate_id(id)?;
             let body = json!({ "posts": [params] });
             call_ghost_api(&state, reqwest::Method::PUT, &format!("/posts/{}/edit", id), vec![], Some(body))
         }
@@ -623,6 +661,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         move |params: Value| {
             let id = params.get("id").and_then(|v| v.as_str())
                 .ok_or_else(|| MCPError::Protocol("Missing id".to_string()))?;
+            let id = validate_id(id)?;
             call_ghost_api(&state, reqwest::Method::DELETE, &format!("/posts/{}", id), vec![], None)
         }
     })?;
@@ -639,6 +678,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 query.push(("offset".to_string(), offset.to_string()));
             }
             if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
+                let status = validate_status(status)?;
                 query.push(("filter".to_string(), format!("status:{}", status)));
             }
 
@@ -651,9 +691,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let state = state.clone();
         move |params: Value| {
             let endpoint = if let Some(id) = params.get("id").and_then(|v| v.as_str()) {
-                format!("/pages/{}", id)
+                format!("/pages/{}", validate_id(id)?)
             } else if let Some(slug) = params.get("slug").and_then(|v| v.as_str()) {
-                format!("/pages/slug/{}", slug)
+                format!("/pages/slug/{}", validate_slug(slug)?)
             } else {
                 return Err(MCPError::Protocol("Missing id or slug".to_string()));
             };
@@ -677,6 +717,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         move |params: Value| {
             let id = params.get("id").and_then(|v| v.as_str())
                 .ok_or_else(|| MCPError::Protocol("Missing id".to_string()))?;
+            let id = validate_id(id)?;
             let body = json!({ "pages": [params] });
             call_ghost_api(&state, reqwest::Method::PUT, &format!("/pages/{}", id), vec![], Some(body))
         }
@@ -688,6 +729,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         move |params: Value| {
             let id = params.get("id").and_then(|v| v.as_str())
                 .ok_or_else(|| MCPError::Protocol("Missing id".to_string()))?;
+            let id = validate_id(id)?;
             call_ghost_api(&state, reqwest::Method::DELETE, &format!("/pages/{}", id), vec![], None)
         }
     })?;
